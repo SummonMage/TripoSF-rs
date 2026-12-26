@@ -5,15 +5,18 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1"
-bytemuck = "1"
+bytemuck = { version = "1", features = ["extern_crate_alloc"] }
 gemm = "0.19"
 glam = "0.30"
 gltf = { version = "1.4", default-features = false, features = ["utils"] }
-mage-inference = { git = "https://github.com/SummonMage/MAGE-Inference-rs.git", rev = "c17547da3c669f8d50b953ffc1a8136156ae88ba" }
 rand = "0.9"
 rayon = "1"
 safetensors = "0.7"
 serde_json = "1"
+mage-inference = { git = "https://github.com/SummonMage/MAGE-Inference-rs.git", rev = "c17547da3c669f8d50b953ffc1a8136156ae88ba" }
+
+[dev-dependencies]
+mage-inference = { git = "https://github.com/SummonMage/MAGE-Inference-rs.git", rev = "c17547da3c669f8d50b953ffc1a8136156ae88ba", features = ["vulkan"] }
 
 [profile.release]
 codegen-units = 1
