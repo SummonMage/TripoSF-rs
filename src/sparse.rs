@@ -1,8 +1,9 @@
 use crate::{
     Coord,
-    network::{WIDTH, Weights, add, matmul},
+    network::{WIDTH, Weights, add},
     surface::Field,
 };
+use mage_inference::gemm::matmul;
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 use std::collections::HashMap;

@@ -1,8 +1,7 @@
 use crate::{Coord, sample::Samples};
 use anyhow::{Context, Result, ensure};
-use candle_core::{Device, Module, Tensor};
-use mage_inference::{candle, noise::Noise};
-use rayon::prelude::*;
+use candle_core::{Module, Tensor};
+use mage_inference::{candle, gemm::{matmul, packed_attention}, noise::Noise};
 use safetensors::{Dtype, SafeTensors};
 use std::{collections::{BTreeMap,HashMap}, path::Path};
 
@@ -63,7 +62,7 @@ impl Weights {
         let tensors = SafeTensors::deserialize(&data)?;
         let mut weights = HashMap::new();
         let mut projections = HashMap::new();
-        let pack = candle::enabled();
+        let device = candle::device()?;
         for (name,shape) in schema() {
             let view = tensors.tensor(&name)?;
             ensure!(view.dtype()==Dtype::F32 && view.shape()==shape, "{name}: expected F32 {shape:?}, got {:?} {:?}",view.dtype(),view.shape());
@@ -71,13 +70,13 @@ impl Weights {
             ensure!(values.iter().all(|v| v.is_finite()),"non-finite weights in {name}");
             // Only the window transformers. Keep point pooling, latent moments,
             // pruning and surface heads on their original f32 path.
-            if pack && (name.starts_with("encoder.blocks.") || name.starts_with("decoder.blocks.")) {
+            if name.starts_with("encoder.blocks.") || name.starts_with("decoder.blocks.") {
                 if let Some(layer) = name.strip_suffix(".weight") {
                     // The sorted schema visits the bias before its weight.
                     let bias = weights.remove(&format!("{layer}.bias"))
                         .with_context(|| format!("missing bias for {layer}"))?;
-                    let bias = Tensor::from_vec(bias, shape[0], &Device::Cpu)?;
-                    let weight = Tensor::from_vec(values, shape.as_slice(), &Device::Cpu)?;
+                    let bias = Tensor::from_vec(bias, shape[0], &device)?;
+                    let weight = Tensor::from_vec(values, shape.as_slice(), &device)?;
                     projections.insert(layer.to_owned(), candle::Linear::new(&weight, Some(bias))?);
                     continue;
                 }
@@ -88,10 +87,8 @@ impl Weights {
     }
 
     fn project(&self, name: &str, x: &[f32], c: usize) -> Result<Vec<f32>> {
-        let Some(layer) = self.1.get(name) else {
-            return Ok(self.linear(name, x, c));
-        };
-        let input = Tensor::from_slice(x, (x.len()/c, c), &Device::Cpu)?;
+        let layer = &self.1[name];
+        let input = Tensor::from_slice(x, (x.len()/c, c), &candle::device()?)?;
         Ok(layer.forward(&input)?.flatten_all()?.to_vec1::<f32>()?)
     }
 
@@ -223,28 +220,7 @@ impl Weights {
 }
 
 fn attention(qkv:&[f32],out:&mut [f32]) {
-    let n=out.len()/WIDTH;
-    let heads:Vec<Vec<f32>>=(0..WIDTH/HEAD).into_par_iter().map(|h|{
-        let [q,k,v]=[0,1,2].map(|projection|{
-            qkv.chunks_exact(3*WIDTH).flat_map(|row| row[projection*WIDTH+h*HEAD..][..HEAD].iter().copied()).collect::<Vec<_>>()
-        });
-        let mut scores=vec![0.;n*n];
-        matmul(&q,&k,&mut scores,HEAD,n,true);
-        for row in scores.chunks_exact_mut(n) {
-            let max=row.iter().copied().fold(f32::NEG_INFINITY,f32::max);
-            let mut sum=0.;
-            for s in row.iter_mut() { *s=((*s-max)/8.).exp();sum+=*s; }
-            for s in row { *s/=sum; }
-        }
-        let mut y=vec![0.;n*HEAD];
-        matmul(&scores,&v,&mut y,n,HEAD,false);
-        y
-    }).collect();
-    for (h,values) in heads.into_iter().enumerate() {
-        for (row,v) in out.chunks_exact_mut(WIDTH).zip(values.chunks_exact(HEAD)) {
-            row[h*HEAD..][..HEAD].copy_from_slice(v);
-        }
-    }
+    packed_attention(qkv, out, WIDTH / HEAD, HEAD);
 }
 
 fn mean(values:&[f32],c:usize)->Vec<f32>{
@@ -265,22 +241,6 @@ fn normalize(x:&mut [f32],c:usize,eps:f32) {
         let var=row.iter().map(|v|(v-mu).powi(2)).sum::<f32>()/c as f32;
         let scale=(var+eps).sqrt().recip();
         for v in row { *v=(*v-mu)*scale; }
-    }
-}
-
-pub fn matmul(a:&[f32],b:&[f32],dst:&mut [f32],k:usize,n:usize,transpose:bool){
-    let m=a.len()/k;
-    assert_eq!(m*k,a.len());
-    assert_eq!(k*n,b.len());
-    assert_eq!(m*n,dst.len());
-    let (cs,rs)=if transpose {(k,1)}else{(1,n)};
-    let par=if m*k*n>4_000_000 { gemm::Parallelism::Rayon(0) } else { gemm::Parallelism::None };
-    // SAFETY: contiguous matrix sizes checked above; only B's strides can
-    // change, and the mutable destination cannot alias either input slice.
-    unsafe {
-        gemm::gemm(m,n,k,dst.as_mut_ptr(),1,n as isize,false,
-            a.as_ptr(),1,k as isize,b.as_ptr(),cs as isize,rs as isize,
-            0.,1.,false,false,false,par);
     }
 }
 
