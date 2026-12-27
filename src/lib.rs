@@ -17,8 +17,8 @@ pub fn reconstruct_seeded(weights: &Path, mesh: &Path, output: &Path, seed: u32)
     let model = network::Weights::load(weights)?;
     let samples = sample::sample(&input, 256, 819_200, seed.into())?;
     eprintln!("Encoding {} surface cells", samples.len());
-    let (coords, latent) = model.encode(samples, seed, false);
-    let decoded = model.decode(&coords, &latent);
+    let (coords, latent) = model.encode(samples, seed, false)?;
+    let decoded = model.decode(&coords, &latent)?;
     let field = model.upsample(&coords, &decoded)?;
     drop(decoded);
     drop(model);

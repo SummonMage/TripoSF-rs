@@ -1,6 +1,7 @@
 use crate::{Coord, sample::Samples};
 use anyhow::{Context, Result, ensure};
-use mage_inference::noise::Noise;
+use candle_core::{Device, Module, Tensor};
+use mage_inference::{candle, noise::Noise};
 use rayon::prelude::*;
 use safetensors::{Dtype, SafeTensors};
 use std::{collections::{BTreeMap,HashMap}, path::Path};
@@ -11,7 +12,7 @@ const HEAD: usize = 64;
 const BLOCKS: usize = 12;
 const TILE: usize = 1024;
 
-pub struct Weights(pub HashMap<String, Vec<f32>>);
+pub struct Weights(pub HashMap<String, Vec<f32>>, HashMap<String, candle::Linear>);
 
 fn schema() -> BTreeMap<String, Vec<usize>> {
     let mut keys = BTreeMap::new();
@@ -61,14 +62,37 @@ impl Weights {
         let data = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         let tensors = SafeTensors::deserialize(&data)?;
         let mut weights = HashMap::new();
+        let mut projections = HashMap::new();
+        let pack = candle::enabled();
         for (name,shape) in schema() {
             let view = tensors.tensor(&name)?;
             ensure!(view.dtype()==Dtype::F32 && view.shape()==shape, "{name}: expected F32 {shape:?}, got {:?} {:?}",view.dtype(),view.shape());
             let values: Vec<f32> = bytemuck::pod_collect_to_vec(view.data());
             ensure!(values.iter().all(|v| v.is_finite()),"non-finite weights in {name}");
+            // Only the window transformers. Keep point pooling, latent moments,
+            // pruning and surface heads on their original f32 path.
+            if pack && (name.starts_with("encoder.blocks.") || name.starts_with("decoder.blocks.")) {
+                if let Some(layer) = name.strip_suffix(".weight") {
+                    // The sorted schema visits the bias before its weight.
+                    let bias = weights.remove(&format!("{layer}.bias"))
+                        .with_context(|| format!("missing bias for {layer}"))?;
+                    let bias = Tensor::from_vec(bias, shape[0], &Device::Cpu)?;
+                    let weight = Tensor::from_vec(values, shape.as_slice(), &Device::Cpu)?;
+                    projections.insert(layer.to_owned(), candle::Linear::new(&weight, Some(bias))?);
+                    continue;
+                }
+            }
             weights.insert(name, values);
         }
-        Ok(Self(weights))
+        Ok(Self(weights, projections))
+    }
+
+    fn project(&self, name: &str, x: &[f32], c: usize) -> Result<Vec<f32>> {
+        let Some(layer) = self.1.get(name) else {
+            return Ok(self.linear(name, x, c));
+        };
+        let input = Tensor::from_slice(x, (x.len()/c, c), &Device::Cpu)?;
+        Ok(layer.forward(&input)?.flatten_all()?.to_vec1::<f32>()?)
     }
 
     pub fn linear(&self, name: &str, x: &[f32], c: usize) -> Vec<f32> {
@@ -111,7 +135,7 @@ impl Weights {
         spans.iter().flat_map(|r| mean(&h[r.start*1024..r.end*1024],1024)).collect()
     }
 
-    pub fn encode(&self, samples: Samples, seed:u32, posterior_mean:bool) -> (Vec<Coord>, Vec<f32>) {
+    pub fn encode(&self, samples: Samples, seed:u32, posterior_mean:bool) -> Result<(Vec<Coord>, Vec<f32>)> {
         let coords:Vec<_> = samples.keys().copied().collect();
         let mut x=Vec::with_capacity(coords.len()*WIDTH);
         let mut points=Vec::new();
@@ -126,7 +150,7 @@ impl Weights {
                 spans.clear();
             }
         }
-        self.transform("encoder",&coords,&mut x);
+        self.transform("encoder",&coords,&mut x)?;
         let mut z=if posterior_mean {vec![0.;coords.len()*8]} else { Noise::new(seed).latent(coords.len()*8) };
         for (h,noise) in x.chunks_mut(TILE*WIDTH).zip(z.chunks_mut(TILE*8)) {
             normalize(h,WIDTH,1e-5);
@@ -135,16 +159,16 @@ impl Weights {
                 for j in 0..8 { n[j]=m[j]+n[j]*(0.5*m[j+8].clamp(-30.,20.)).exp(); }
             }
         }
-        (coords,z)
+        Ok((coords,z))
     }
 
-    pub fn decode(&self, coords:&[Coord], z:&[f32]) -> Vec<f32> {
+    pub fn decode(&self, coords:&[Coord], z:&[f32]) -> Result<Vec<f32>> {
         let mut x=self.linear("decoder.input_layer",z,8);
-        self.transform("decoder",coords,&mut x);
-        x
+        self.transform("decoder",coords,&mut x)?;
+        Ok(x)
     }
 
-    fn transform(&self,p:&str,coords:&[Coord],x:&mut [f32]) {
+    fn transform(&self,p:&str,coords:&[Coord],x:&mut [f32]) -> Result<()> {
         let mut pe=[[0.;256];256];
         for (i,v) in pe.iter_mut().enumerate() {
             for j in 0..128 {
@@ -176,24 +200,25 @@ impl Weights {
                 for &j in groups.iter().flatten() { batch.extend_from_slice(&x[j*WIDTH..][..WIDTH]); }
                 let mut h=batch.clone();
                 normalize(&mut h,WIDTH,1e-6);
-                let qkv=self.linear(&format!("{name}.attn.to_qkv"),&h,WIDTH);
+                let qkv=self.project(&format!("{name}.attn.to_qkv"),&h,WIDTH)?;
                 let mut off=0;
                 for g in groups {
                     let end=off+g.len()*WIDTH;
                     attention(&qkv[3*off..3*end],&mut h[off..end]);
                     off=end;
                 }
-                add(&mut batch,&self.linear(&format!("{name}.attn.to_out"),&h,WIDTH));
+                add(&mut batch,&self.project(&format!("{name}.attn.to_out"),&h,WIDTH)?);
                 h.copy_from_slice(&batch);
                 normalize(&mut h,WIDTH,1e-6);
-                let mut mid=self.linear(&format!("{name}.mlp.mlp.0"),&h,WIDTH);
+                let mut mid=self.project(&format!("{name}.mlp.mlp.0"),&h,WIDTH)?;
                 for v in &mut mid { *v *= 0.5*(1.+(0.7978846 * (*v+0.044715 * v.powi(3))).tanh()); }
-                add(&mut batch,&self.linear(&format!("{name}.mlp.mlp.2"),&mid,4*WIDTH));
+                add(&mut batch,&self.project(&format!("{name}.mlp.mlp.2"),&mid,4*WIDTH)?);
                 for (&j,row) in groups.iter().flatten().zip(batch.chunks_exact(WIDTH)) {
                     x[j*WIDTH..][..WIDTH].copy_from_slice(row);
                 }
             }
         }
+        Ok(())
     }
 }
 

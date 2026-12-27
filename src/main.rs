@@ -31,6 +31,7 @@ fn main() -> Result<()> {
         *slot = Some(PathBuf::from(path));
     }
     let weights = weights.context(USAGE)?;
+    let _session = mage_inference::runtime::Session::enter().map_err(anyhow::Error::msg)?;
     let mesh = mesh.context(USAGE)?;
     let output = output.context(USAGE)?;
     ensure!(weights.is_dir(), "weights directory not found: {}", weights.display());

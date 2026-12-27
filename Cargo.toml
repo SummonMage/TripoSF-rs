@@ -13,10 +13,11 @@ rand = "0.9"
 rayon = "1"
 safetensors = "0.7"
 serde_json = "1"
-mage-inference = { git = "https://github.com/SummonMage/MAGE-Inference-rs.git", rev = "c17547da3c669f8d50b953ffc1a8136156ae88ba" }
+candle-core = "0.10.2"
+mage-inference = { path = "../MAGE-Inference-rs", features = ["candle"] }
 
 [dev-dependencies]
-mage-inference = { git = "https://github.com/SummonMage/MAGE-Inference-rs.git", rev = "c17547da3c669f8d50b953ffc1a8136156ae88ba", features = ["vulkan"] }
+mage-inference = { path = "../MAGE-Inference-rs", features = ["vulkan"] }
 
 [profile.release]
 codegen-units = 1

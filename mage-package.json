@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "executable": "triposf",
+  "operations": {
+    "triposf.mesh": {
+      "args": ["--mesh", "@mesh.glb", "--seed", "$seed", "--output", "!result.glb"],
+      "params": {"seed": "u32"}
+    }
+  }
+}
