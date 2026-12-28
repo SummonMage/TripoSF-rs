@@ -247,6 +247,27 @@ fn normalize(x:&mut [f32],c:usize,eps:f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_projection_preserves_rows_and_bias() -> Result<()> {
+        candle::init_worker()?;
+        let device = candle::device()?;
+        let weight = Tensor::ones((64, WIDTH), candle_core::DType::F32, &device)?;
+        let bias = Tensor::arange(0f32, 64f32, &device)?;
+        let layer = candle::Linear::new(&weight, Some(bias))?;
+        let weights = Weights(HashMap::new(), HashMap::from([("window".into(), layer)]));
+        let mut input = vec![0.; 32 * WIDTH];
+        for (i, row) in input.chunks_exact_mut(WIDTH).enumerate() {
+            row[i] = i as f32;
+        }
+        let output = weights.project("window", &input, WIDTH)?;
+        assert_eq!(output.len(), 32 * 64);
+        for (i, &v) in output.iter().enumerate() {
+            assert!((v - (i / 64 + i % 64) as f32).abs() < 1e-3);
+        }
+        Ok(())
+    }
+
     #[test]
     fn window_matches_mage_attention() {
         let x:Vec<_>=(0..9*WIDTH).map(|i| (i as f32*0.07).sin()).collect();

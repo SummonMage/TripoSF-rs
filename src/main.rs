@@ -37,5 +37,6 @@ fn main() -> Result<()> {
     ensure!(weights.is_dir(), "weights directory not found: {}", weights.display());
     ensure!(matches!(output.extension().and_then(|v| v.to_str()), Some(v) if v.eq_ignore_ascii_case("glb") || v.eq_ignore_ascii_case("obj")), "output must be .glb or .obj");
     ensure!(mesh != output, "choose an output path different from the input");
+    mage_inference::candle::init_worker()?;
     triposf::reconstruct_seeded(&weights, &mesh, &output, seed.unwrap_or(42))
 }
